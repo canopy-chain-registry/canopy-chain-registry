@@ -1,4 +1,4 @@
-module github.com/canopy-network/go-plugin
+module github.com/canopy-chain-registry/canopy-chain-registry/plugin/go
 
 go 1.26
 

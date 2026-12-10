@@ -11,20 +11,29 @@ import (
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
+
+	"github.com/canopy-chain-registry/canopy-chain-registry/plugin/go/ccr"
 )
 
 /* This file contains the base contract implementation that overrides the basic 'transfer' functionality */
 
 // PluginConfig: the configuration of the contract
 var ContractConfig = &PluginConfig{
-	Name:                  "go_plugin_contract",
-	Id:                    1,
-	Version:               1,
-	SupportedTransactions: []string{"send"},
+	Name:    "go_plugin_contract",
+	Id:      1,
+	Version: 1,
+	// base 'send' plus the additive, admin-only Canopy Chain Registry (CCR) transactions
+	SupportedTransactions: []string{"send", "registerChain", "updateChain", "deleteChain"},
 	TransactionTypeUrls: []string{
 		"type.googleapis.com/types.MessageSend",
+		"type.googleapis.com/types.MessageRegisterChain",
+		"type.googleapis.com/types.MessageUpdateChain",
+		"type.googleapis.com/types.MessageDeleteChain",
 	},
-	EventTypeUrls: nil,
+	// CustomStatePrefixes declares the plugin-owned key prefixes for CCR records. Canopy panics at
+	// handshake if any collides with a core-reserved prefix (1-15), so these live well above it.
+	CustomStatePrefixes: [][]byte{ccr.ChainPrefix(), ccr.SetPrefix()},
+	EventTypeUrls:       nil,
 }
 
 // init sets FileDescriptorProtos after ensuring .pb.go files are initialized
@@ -36,10 +45,12 @@ func init() {
 	file_tx_proto_init()
 
 	var fds [][]byte
-	// Include google/protobuf/any.proto first as it's a dependency of event.proto and tx.proto
+	// Include google/protobuf/any.proto first as it's a dependency of event.proto and tx.proto.
+	// ccr.File_ccr_proto is included so the FSM learns the additive CCR message types at handshake
+	// (the CCR messages live in the standalone `ccr` package but still in proto package `types`).
 	for _, file := range []protoreflect.FileDescriptor{
 		anypb.File_google_protobuf_any_proto,
-		File_account_proto, File_event_proto, File_plugin_proto, File_tx_proto,
+		File_account_proto, File_event_proto, File_plugin_proto, File_tx_proto, ccr.File_ccr_proto,
 	} {
 		fd, _ := proto.Marshal(protodesc.ToFileDescriptorProto(file))
 		fds = append(fds, fd)
@@ -51,8 +62,16 @@ func init() {
 type Contract struct {
 	Config    Config
 	FSMConfig *PluginFSMConfig // fsm configuration
-	plugin    *Plugin          // plugin connection
+	plugin    stateBackend     // plugin connection (interface for testability; *Plugin in production)
 	fsmId     uint64           // the id of the requesting fsm
+}
+
+// stateBackend abstracts the plugin's state read/write operations against the FSM so that
+// contract logic (the Deliver* handlers) can be unit-tested with an in-memory fake without a
+// running node. The production implementation is *Plugin (see plugin.go).
+type stateBackend interface {
+	StateRead(c *Contract, request *PluginStateReadRequest) (*PluginStateReadResponse, *PluginError)
+	StateWrite(c *Contract, request *PluginStateWriteRequest) (*PluginStateWriteResponse, *PluginError)
 }
 
 // Genesis() implements logic to import a json file to create the state at height 0 and export the state at any height
@@ -97,6 +116,12 @@ func (c *Contract) CheckTx(request *PluginCheckRequest) *PluginCheckResponse {
 	switch x := msg.(type) {
 	case *MessageSend:
 		return c.CheckMessageSend(x)
+	case *ccr.MessageRegisterChain:
+		return c.CheckMessageRegisterChain(x)
+	case *ccr.MessageUpdateChain:
+		return c.CheckMessageUpdateChain(x)
+	case *ccr.MessageDeleteChain:
+		return c.CheckMessageDeleteChain(x)
 	default:
 		return &PluginCheckResponse{Error: ErrInvalidMessageCast()}
 	}
@@ -113,6 +138,12 @@ func (c *Contract) DeliverTx(request *PluginDeliverRequest) *PluginDeliverRespon
 	switch x := msg.(type) {
 	case *MessageSend:
 		return c.DeliverMessageSend(x, request.Tx.Fee, request.Tx.Memo)
+	case *ccr.MessageRegisterChain:
+		return c.DeliverMessageRegisterChain(x, request.Tx.Fee)
+	case *ccr.MessageUpdateChain:
+		return c.DeliverMessageUpdateChain(x, request.Tx.Fee)
+	case *ccr.MessageDeleteChain:
+		return c.DeliverMessageDeleteChain(x, request.Tx.Fee)
 	default:
 		return &PluginDeliverResponse{Error: ErrInvalidMessageCast()}
 	}

@@ -1,0 +1,58 @@
+syntax = "proto3";
+package types;
+// NOTE: this lives in its OWN proto file (ccr.proto) and its OWN go package (ccr) — separate from the
+// core tx.proto/account.proto. It keeps proto package `types` (so transaction type URLs remain
+// `type.googleapis.com/types.MessageRegisterChain`) but defines ONLY CCR-specific messages. Because
+// these message names (and the file path) do not collide with the canopy core `types` messages, this
+// package can be imported alongside the canopy module in a single binary (e.g. an external verifier)
+// without a duplicate protobuf registration panic.
+option go_package = "github.com/canopy-chain-registry/canopy-chain-registry/ccr";
+
+// CCR (Canopy Chain Registry) transactions and records
+//
+// A chain id (a positive integer) maps to exactly one human-readable chain name. A chain id can only
+// be registered once. The registry is permissioned: only the hard-coded admin addresses may register,
+// update or delete chain ids, and any admin may modify any chain id.
+
+// MessageRegisterChain registers a new chain id with its name; fails if the chain id is already taken
+message MessageRegisterChain {
+  // chain_id: the chain id to register (must be > 0)
+  uint64 chain_id = 1; // @gotags: json:"chainId"
+  // name: the human-readable name associated with the chain id
+  string name = 2;
+  // signer: the admin address that must sign this transaction (20 bytes)
+  bytes signer = 3;
+}
+
+// MessageUpdateChain changes the name associated with an existing chain id; admin only
+message MessageUpdateChain {
+  // chain_id: the existing chain id to update
+  uint64 chain_id = 1; // @gotags: json:"chainId"
+  // new_name: the new human-readable name for the chain id
+  string new_name = 2; // @gotags: json:"newName"
+  // signer: the admin address that must sign this transaction (20 bytes)
+  bytes signer = 3;
+}
+
+// MessageDeleteChain removes an existing chain id, freeing it to be registered again; admin only
+message MessageDeleteChain {
+  // chain_id: the existing chain id to delete
+  uint64 chain_id = 1; // @gotags: json:"chainId"
+  // signer: the admin address that must sign this transaction (20 bytes)
+  bytes signer = 2;
+}
+
+// ChainRecord is the primary CCR record, stored keyed by the chain id
+message ChainRecord {
+  // chain_id: the registered chain id
+  uint64 chain_id = 1; // @gotags: json:"chainId"
+  // name: the human-readable name associated with the chain id
+  string name = 2;
+}
+
+// ChainSet is the commitment of every registered chain id, stored under a single key. Its membership
+// proof guarantees the completeness of a 'list chains' result (a node cannot silently drop a chain id).
+message ChainSet {
+  // chain_ids: the sorted, de-duplicated list of registered chain ids
+  repeated uint64 chain_ids = 1; // @gotags: json:"chainIds"
+}

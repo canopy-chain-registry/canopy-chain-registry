@@ -78,3 +78,26 @@ func ErrTxFeeBelowStateLimit() *PluginError {
 func ErrInvalidPluginConfig(reason string) *PluginError {
 	return NewError(15, DefaultModule, fmt.Sprintf("pluginConfig is not in the expected form: %s", reason))
 }
+
+// CCR (Canopy Chain Registry) errors. Codes start at 16 so they sit above the existing plugin errors
+// (ErrInvalidPluginConfig is 15) and never collide with them.
+
+func ErrChainExists() *PluginError {
+	return NewError(16, DefaultModule, "the chain id is already registered")
+}
+
+func ErrChainNotFound() *PluginError {
+	return NewError(17, DefaultModule, "the chain id does not exist")
+}
+
+func ErrNotChainAdmin() *PluginError {
+	return NewError(18, DefaultModule, "the signer is not a chain registry admin")
+}
+
+func ErrInvalidChainId() *PluginError {
+	return NewError(19, DefaultModule, "the chain id is invalid")
+}
+
+func ErrInvalidChainName() *PluginError {
+	return NewError(20, DefaultModule, "the chain name is invalid")
+}

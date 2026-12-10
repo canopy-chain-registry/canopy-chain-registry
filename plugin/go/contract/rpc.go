@@ -38,8 +38,13 @@ func (p *Plugin) StartRPCServer() {
 	//   })
 	//
 	mux := http.NewServeMux()
+	// register the CCR (Canopy Chain Registry) read-only query endpoints:
+	//   GET /v1/query/ccr/chain?id=<chainId>&height=<height>
+	//   GET /v1/query/ccr/chains?height=<height>
+	// each response embeds a merkle proof fetched over the plugin<->FSM socket (detached query, prove=true)
+	p.RegisterCCRRoutes(mux)
 	// log the build marker so the running version is obvious in the log
-	log.Printf("plugin RPC server (%s) listening on %s (no custom routes registered)", PluginBuild, addr)
+	log.Printf("plugin RPC server (%s) listening on %s (CCR routes registered)", PluginBuild, addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Printf("plugin RPC server error: %v", err)
 	}
