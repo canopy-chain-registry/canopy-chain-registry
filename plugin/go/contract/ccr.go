@@ -30,6 +30,7 @@ ChainSet value is kept sorted/de-duplicated so its serialization is reproducible
 // ids. Changing this list changes consensus rules, so every node on the chain must run the same list.
 var AdminAddresses = []string{
 	"12ca7f863e452003a5689e37dafd741a7205408c",
+	"31c1c98aa2d866d1315698aab935f5129ed97f6c",
 }
 
 // admins is the decoded form of AdminAddresses.
