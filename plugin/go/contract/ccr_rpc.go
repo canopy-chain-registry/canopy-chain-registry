@@ -69,21 +69,61 @@ type ChainResponse struct {
 	Proof []CCRProofNode `json:"proof"`
 }
 
-// ChainsResponse is the client-facing response for /v1/query/ccr/chains.
+const (
+	// defaultChainsPerPage is the page size of /v1/query/ccr/chains when perPage is omitted.
+	defaultChainsPerPage = 10
+	// maxChainsPerPage caps perPage so a single page (one proof per row) stays bounded.
+	maxChainsPerPage = 100
+)
+
+// CCRProvenValue is a single proven state entry: the key, its raw committed value and its proof.
+type CCRProvenValue struct {
+	// Key: the exact state key proven (the client MUST recompute and compare this)
+	Key HexBytes `json:"key"`
+	// Value: the raw committed value, empty for a non-membership proof
+	Value HexBytes `json:"value"`
+	// Proof: the merkle membership (value present) or non-membership (value empty) proof
+	Proof []CCRProofNode `json:"proof"`
+}
+
+// ChainEntry is one row of a /v1/query/ccr/chains page: a registered chain id, its name and the
+// proof of its committed ChainRecord.
+type ChainEntry struct {
+	// ChainId: the registered chain id
+	ChainId uint64 `json:"chainId"`
+	// Name: the name associated with the chain id
+	Name string `json:"name"`
+	CCRProvenValue
+}
+
+// ChainsResponse is the client-facing response for /v1/query/ccr/chains: one page of the registered
+// chain ids (ascending) with their names. Everything is proven against StateRoot at Height:
+//   - ChainSet proves the complete sorted id list, so a client can check TotalCount and that Results
+//     is exactly the requested slice of it;
+//   - each entry in Results proves its own ChainRecord (id and name).
 type ChainsResponse struct {
 	// Height: the committed height the answer was read at
 	Height uint64 `json:"height"`
-	// ChainIds: the complete, sorted set of registered chain ids (authoritative, from the committed
-	// ChainSet). Completeness is provable via the single membership proof below.
-	ChainIds []uint64 `json:"chainIds"`
-	// Key: the exact ChainSet state key proven (client recomputes and compares)
-	Key HexBytes `json:"key"`
-	// Value: the raw committed ChainSet value, empty when no chain ids are registered
-	Value HexBytes `json:"value"`
-	// StateRoot: the state root the proof commits to at Height
+	// StateRoot: the state root every proof commits to at Height
 	StateRoot HexBytes `json:"stateRoot"`
-	// Proof: the membership proof for the ChainSet commitment (or non-membership if empty)
-	Proof []CCRProofNode `json:"proof"`
+	// PageNumber: the 1-based page returned
+	PageNumber int `json:"pageNumber"`
+	// PerPage: the page size used (1..100)
+	PerPage int `json:"perPage"`
+	// TotalCount: the number of registered chain ids
+	TotalCount int `json:"totalCount"`
+	// TotalPages: the number of pages at PerPage (0 when nothing is registered)
+	TotalPages int `json:"totalPages"`
+	// ChainSet: the proven ChainSet commitment (non-membership proof when nothing is registered)
+	ChainSet CCRProvenValue `json:"chainSet"`
+	// Results: the page's chains, in ascending chain id order (empty past the last page)
+	Results []ChainEntry `json:"results"`
+}
+
+// ccrProofQuerier is the proven, detached state read path the CCR query endpoints depend on.
+type ccrProofQuerier interface {
+	QueryStateWithProof(height uint64, key []byte) (*StateProof, *PluginError)
+	QueryStatesWithProof(height uint64, keys [][]byte) (*StatesProof, *PluginError)
 }
 
 // RegisterCCRRoutes() registers the CCR read-only query endpoints on the given mux.
@@ -127,32 +167,113 @@ func (p *Plugin) handleGetChain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
-// handleListChains serves GET /v1/query/ccr/chains?height=<height>
-// It returns the complete set of registered chain ids plus a completeness proof.
+// handleListChains serves GET /v1/query/ccr/chains?page=<n>&perPage=<1..100>&height=<height>
+// It returns one page of the registered chain ids with their names, plus the proofs described on
+// ChainsResponse.
 func (p *Plugin) handleListChains(w http.ResponseWriter, r *http.Request) {
-	height := parseHeight(r.URL.Query().Get("height"))
-	setKey := ccr.KeyForChainSet()
-	// the ChainSet is a single committed value; its membership proof guarantees the whole result set
-	proof, err := p.QueryStateWithProof(height, setKey)
+	page, perPage, ok := parsePagination(r.URL.Query().Get("page"), r.URL.Query().Get("perPage"))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid pagination: page must be >= 1 and perPage between 1 and 100")
+		return
+	}
+	resp, err := listChainsPage(p, parseHeight(r.URL.Query().Get("height")), page, perPage)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Msg)
 		return
 	}
-	resp := &ChainsResponse{
-		Height:    proof.Height,
-		ChainIds:  []uint64{},
-		Key:       setKey,
-		Value:     proof.Value,
-		StateRoot: proof.StateRoot,
-		Proof:     toCCRProof(proof.Proof),
-	}
-	if proof.Exists {
-		set := new(ccr.ChainSet)
-		if uerr := Unmarshal(proof.Value, set); uerr == nil && set.ChainIds != nil {
-			resp.ChainIds = set.ChainIds
-		}
-	}
 	writeJSON(w, resp)
+}
+
+// listChainsPage() reads the ChainSet at height, then proves the requested page's ChainRecords at
+// the height that read resolved to, so the set and the rows come from the same committed state.
+func listChainsPage(q ccrProofQuerier, height uint64, page, perPage int) (*ChainsResponse, *PluginError) {
+	setKey := ccr.KeyForChainSet()
+	setProof, err := q.QueryStateWithProof(height, setKey)
+	if err != nil {
+		return nil, err
+	}
+	var chainIds []uint64
+	if setProof.Exists {
+		set := new(ccr.ChainSet)
+		if err = Unmarshal(setProof.Value, set); err != nil {
+			return nil, err
+		}
+		chainIds = set.ChainIds
+	}
+	resp := &ChainsResponse{
+		Height:     setProof.Height,
+		StateRoot:  setProof.StateRoot,
+		PageNumber: page,
+		PerPage:    perPage,
+		TotalCount: len(chainIds),
+		TotalPages: (len(chainIds) + perPage - 1) / perPage,
+		ChainSet:   CCRProvenValue{Key: setKey, Value: setProof.Value, Proof: toCCRProof(setProof.Proof)},
+		Results:    []ChainEntry{},
+	}
+	start, end := pageBounds(len(chainIds), page, perPage)
+	if start == end {
+		return resp, nil
+	}
+	pageIds := chainIds[start:end]
+	keys := make([][]byte, len(pageIds))
+	for i, id := range pageIds {
+		keys[i] = ccr.KeyForChain(id)
+	}
+	rows, err := q.QueryStatesWithProof(setProof.Height, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range pageIds {
+		row := rows.Keys[i]
+		// every id in the committed ChainSet has a ChainRecord; a gap means inconsistent state
+		if !row.Exists {
+			return nil, ErrChainNotFound()
+		}
+		rec := new(ccr.ChainRecord)
+		if err = Unmarshal(row.Value, rec); err != nil {
+			return nil, err
+		}
+		resp.Results = append(resp.Results, ChainEntry{
+			ChainId:        id,
+			Name:           rec.Name,
+			CCRProvenValue: CCRProvenValue{Key: keys[i], Value: row.Value, Proof: toCCRProof(row.Proof)},
+		})
+	}
+	return resp, nil
+}
+
+// parsePagination() parses the page / perPage query values, applying the defaults (page 1,
+// perPage 10) when they are empty. ok is false for malformed or out-of-range values.
+func parsePagination(pageStr, perPageStr string) (page, perPage int, ok bool) {
+	page, perPage = 1, defaultChainsPerPage
+	if pageStr != "" {
+		v, err := strconv.Atoi(pageStr)
+		if err != nil || v < 1 {
+			return 0, 0, false
+		}
+		page = v
+	}
+	if perPageStr != "" {
+		v, err := strconv.Atoi(perPageStr)
+		if err != nil || v < 1 || v > maxChainsPerPage {
+			return 0, 0, false
+		}
+		perPage = v
+	}
+	return page, perPage, true
+}
+
+// pageBounds() returns the [start, end) slice of a total-length list for a 1-based page; start ==
+// end when the page is past the end.
+func pageBounds(total, page, perPage int) (start, end int) {
+	if page < 1 || perPage < 1 || (page-1) > total/perPage {
+		return total, total
+	}
+	start = (page - 1) * perPage
+	if start > total {
+		return total, total
+	}
+	return start, min(start+perPage, total)
 }
 
 // toCCRProof converts the socket proof nodes into their hex-encoded JSON view.

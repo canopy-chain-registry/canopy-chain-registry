@@ -101,3 +101,7 @@ func ErrInvalidChainId() *PluginError {
 func ErrInvalidChainName() *PluginError {
 	return NewError(20, DefaultModule, "the chain name is invalid")
 }
+
+func ErrMissingQueryResult(key []byte) *PluginError {
+	return NewError(21, DefaultModule, fmt.Sprintf("the query response has no result for key %x", key))
+}

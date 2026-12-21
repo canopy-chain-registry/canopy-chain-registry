@@ -211,6 +211,77 @@ func (p *Plugin) QueryStateWithProof(height uint64, key []byte) (*StateProof, *P
 	return out, nil
 }
 
+// KeyProof is the per-key part of a multi-key proven query: the committed value, whether the key
+// exists, and its membership/non-membership proof.
+type KeyProof struct {
+	// Value is the raw committed value at the key (empty when the key does not exist)
+	Value []byte
+	// Exists reports whether the key currently holds a non-empty value
+	Exists bool
+	// Proof is the membership (Exists) or non-membership (!Exists) proof for the key
+	Proof []*ProofNode
+}
+
+// StatesProof is the result of a detached multi-key query with proofs. Every key is proven against
+// the same StateRoot at the same Height, so the answers are mutually consistent.
+type StatesProof struct {
+	// Keys holds one KeyProof per requested key, in request order
+	Keys []*KeyProof
+	// StateRoot is the state commitment root every proof commits to (authenticate it independently)
+	StateRoot []byte
+	// Height is the concrete committed height the query resolved at
+	Height uint64
+}
+
+// QueryStatesWithProof() is the multi-key form of QueryStateWithProof(): one detached, read-only
+// query at the given height (0 = latest committed) that asks the FSM to prove every key. Results
+// are matched back to the request by query id and returned in request order.
+func (p *Plugin) QueryStatesWithProof(height uint64, keys [][]byte) (*StatesProof, *PluginError) {
+	reads, ids := make([]*PluginKeyRead, len(keys)), make(map[uint64]int, len(keys))
+	for i, key := range keys {
+		id := rand.Uint64()
+		for _, taken := ids[id]; taken; _, taken = ids[id] {
+			id = rand.Uint64()
+		}
+		ids[id] = i
+		reads[i] = &PluginKeyRead{QueryId: id, Key: key, Prove: true}
+	}
+	response, err := p.sendDetachedSync(&PluginToFSM_Query{Query: &PluginQueryRequest{
+		Height: height,
+		Read:   &PluginStateReadRequest{Keys: reads},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	wrapper, ok := response.(*FSMToPlugin_Query)
+	if !ok || wrapper.Query == nil {
+		return nil, ErrUnexpectedFSMToPlugin(reflect.TypeOf(response))
+	}
+	if wrapper.Query.Error != nil {
+		return nil, wrapper.Query.Error
+	}
+	out := &StatesProof{Keys: make([]*KeyProof, len(keys)), StateRoot: wrapper.Query.StateRoot, Height: wrapper.Query.Height}
+	if read := wrapper.Query.GetRead(); read != nil {
+		for _, res := range read.Results {
+			i, found := ids[res.QueryId]
+			if !found {
+				continue
+			}
+			kp := &KeyProof{Exists: res.Exists, Proof: res.Proof}
+			if len(res.Entries) > 0 {
+				kp.Value = res.Entries[0].Value
+			}
+			out.Keys[i] = kp
+		}
+	}
+	for i, kp := range out.Keys {
+		if kp == nil {
+			return nil, ErrMissingQueryResult(keys[i])
+		}
+	}
+	return out, nil
+}
+
 // ListenForInbound() routes inbound requests from the plugin
 func (p *Plugin) ListenForInbound() {
 	for {

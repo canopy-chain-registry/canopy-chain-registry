@@ -40,7 +40,7 @@ func (p *Plugin) StartRPCServer() {
 	mux := http.NewServeMux()
 	// register the CCR (Canopy Chain Registry) read-only query endpoints:
 	//   GET /v1/query/ccr/chain?id=<chainId>&height=<height>
-	//   GET /v1/query/ccr/chains?height=<height>
+	//   GET /v1/query/ccr/chains?page=<n>&perPage=<1..100>&height=<height>
 	// each response embeds a merkle proof fetched over the plugin<->FSM socket (detached query, prove=true)
 	p.RegisterCCRRoutes(mux)
 	// log the build marker so the running version is obvious in the log
